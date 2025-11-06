@@ -1,0 +1,476 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Düdü Oyunu.</title>
+<style>
+  :root{
+    --bg:#0b1220;
+    --panel:#0f1724;
+    --accent:#1fb6ff;
+    --muted:#9aa6bf;
+    --danger:#ff6b6b;
+    --ui-bg: rgba(255,255,255,0.03);
+  }
+  html,body{height:100%;margin:0;font-family:Inter,system-ui,Segoe UI,Arial,sans-serif;background:linear-gradient(180deg,var(--bg),#04101a);color:#e6eef8}
+  .wrap{max-width:900px;margin:18px auto;padding:12px;display:grid;gap:12px}
+  header{display:flex;justify-content:space-between;align-items:center;gap:12px}
+  .title{font-weight:600}
+  .hud{display:flex;gap:12px;align-items:center}
+  .panel{background:var(--panel);padding:10px 12px;border-radius:10px;box-shadow:0 6px 20px rgba(2,8,23,0.6)}
+  #score{font-size:18px;font-weight:700;color:var(--accent)}
+  button{background:var(--ui-bg);border:1px solid rgba(255,255,255,0.04);color:inherit;padding:8px 10px;border-radius:8px;cursor:pointer}
+  button:active{transform:translateY(1px)}
+  #game-area{background:linear-gradient(180deg,rgba(255,255,255,0.02),rgba(255,255,255,0.01));border-radius:12px;padding:10px;display:flex;justify-content:center;align-items:center}
+  canvas{background:transparent;border-radius:10px;display:block}
+  .controls{display:flex;justify-content:space-between;margin-top:8px;gap:8px}
+  .touch-btn{flex:1;padding:12px 6px;border-radius:10px;text-align:center;user-select:none}
+  .muted{color:var(--muted);font-size:13px}
+  /* Game over modal */
+  .modal{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);background:#06101a;padding:18px;border-radius:12px;box-shadow:0 10px 30px rgba(0,0,0,0.6);display:none;min-width:260px}
+  .modal.show{display:block}
+  .modal h3{margin:0 0 8px 0}
+  .row{display:flex;justify-content:space-between;align-items:center}
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <div class="title">Düdü Oyunu.</div>
+        <div class="muted">Ala cart.</div>
+      </div>
+      <div class="hud">
+        <div class="panel" id="scorePanel"><span id="score">0</span></div>
+        <div class="panel muted" id="bestPanel">Best: <span id="best">0</span></div>
+        <button id="pauseBtn">Pause</button>
+        <button id="restartBtn">Restart</button>
+      </div>
+    </header>
+
+    <div id="game-area" class="panel">
+      <canvas id="gameCanvas" width="540" height="720"></canvas>
+    </div>
+
+    <div class="controls">
+      <div id="leftTouch" class="panel touch-btn">◀ Left</div>
+      <div id="rightTouch" class="panel touch-btn">Right ▶</div>
+    </div>
+    <div class="muted">Tip: Use ← / → on keyboard or tap the left/right areas on mobile.</div>
+  </div>
+
+  <div id="gameOver" class="modal">
+    <h3>Game Over</h3>
+    <div class="row"><div>Score</div><div id="finalScore">0</div></div>
+    <div class="row"><div>Best</div><div id="finalBest">0</div></div>
+    <div style="height:12px"></div>
+    <div style="display:flex;gap:8px">
+      <button id="retryBtn">Retry</button>
+      <button id="homeBtn">Close</button>
+    </div>
+  </div>
+
+<script>
+/*
+  Lane Change - plain JS + Canvas
+  Features:
+  - 3 lanes (configurable)
+  - Smooth lane interpolation
+  - Deterministic collision by lane + y-distance threshold
+  - Simple obstacle pooling
+  - Keyboard + touch controls
+  - Pause / Restart, localStorage best score
+  - Fixed timestep update loop for deterministic behavior
+*/
+
+(() => {
+  // =========================
+  // Config
+  // =========================
+  const CONFIG = {
+    lanes: 3,
+    canvasWidth: 540,
+    canvasHeight: 720,
+    roadPadding: 48,
+    laneChangeDuration: 120,      // ms for smooth lane change
+    player: { width: 64, height: 110, yOffset: 72 },
+    obstacle: { width: 62, height: 110, baseSpeed: 260, speedIncreasePerSecond: 6 },
+    spawn: { initialRate: 850, minRate: 300, rateDecreasePerSecond: 6 }, // lower = more frequent
+    poolSize: 20,
+    collisionSafetyFactor: 0.85
+  };
+
+  // =========================
+  // State
+  // =========================
+  const canvas = document.getElementById('gameCanvas');
+  const ctx = canvas.getContext('2d', { alpha: true });
+  canvas.width = CONFIG.canvasWidth;
+  canvas.height = CONFIG.canvasHeight;
+
+  const scoreEl = document.getElementById('score');
+  const bestEl = document.getElementById('best');
+  const pauseBtn = document.getElementById('pauseBtn');
+  const restartBtn = document.getElementById('restartBtn');
+  const leftTouch = document.getElementById('leftTouch');
+  const rightTouch = document.getElementById('rightTouch');
+  const gameOverModal = document.getElementById('gameOver');
+  const finalScore = document.getElementById('finalScore');
+  const finalBest = document.getElementById('finalBest');
+  const bestKey = 'lane-change-best';
+
+  let bestScore = parseInt(localStorage.getItem(bestKey) || '0', 10);
+  bestEl.textContent = bestScore;
+
+  // lanes x positions
+  const laneXs = [];
+  const laneWidth = (CONFIG.canvasWidth - CONFIG.roadPadding*2) / CONFIG.lanes;
+  for (let i=0;i<CONFIG.lanes;i++){
+    laneXs.push(CONFIG.roadPadding + i*laneWidth + laneWidth/2);
+  }
+
+  // Player
+  const player = {
+    lane: Math.floor(CONFIG.lanes/2),
+    targetLane: Math.floor(CONFIG.lanes/2),
+    x: laneXs[Math.floor(CONFIG.lanes/2)],
+    y: canvas.height - CONFIG.player.yOffset,
+    width: CONFIG.player.width,
+    height: CONFIG.player.height,
+    laneChangeStart: 0, // timestamp
+    laneChangeFromX: null,
+    laneChangeToX: null,
+    queue: null // one queued input
+  };
+
+  // Obstacles pool
+  const pool = [];
+  for (let i=0;i<CONFIG.poolSize;i++){
+    pool.push({ active:false, lane:0, x:0, y:-1000, speed:0, w:CONFIG.obstacle.width, h:CONFIG.obstacle.height });
+  }
+
+  // Game variables
+  let running = false;
+  let paused = false;
+  let lastTime = 0;
+  let spawnTimer = 0;
+  let spawnRate = CONFIG.spawn.initialRate;
+  let elapsed = 0; // seconds
+  let score = 0;
+
+  // Fixed timestep
+  const TICK = 1000/60; // ms (60 Hz)
+  let accumulator = 0;
+
+  // =========================
+  // Utility / Spawning / Pool
+  // =========================
+  function getInactive() {
+    for (const p of pool) if (!p.active) return p;
+    return null;
+  }
+
+  function spawnObstacle() {
+    const p = getInactive();
+    if (!p) return;
+    const lane = Math.floor(Math.random()*CONFIG.lanes);
+    p.active = true;
+    p.lane = lane;
+    p.x = laneXs[lane];
+    p.y = -CONFIG.obstacle.height - 10;
+    // Speed increases slightly with time
+    p.speed = CONFIG.obstacle.baseSpeed + CONFIG.obstacle.speedIncreasePerSecond * elapsed;
+  }
+
+  function resetGame() {
+    // deactivate pool
+    pool.forEach(o => { o.active = false; o.y = -1000; });
+    player.lane = player.targetLane = Math.floor(CONFIG.lanes/2);
+    player.x = laneXs[player.lane];
+    player.laneChangeStart = 0;
+    player.queue = null;
+    spawnRate = CONFIG.spawn.initialRate;
+    spawnTimer = 0;
+    elapsed = 0;
+    score = 0;
+    running = true;
+    paused = false;
+    lastTime = performance.now();
+    accumulator = 0;
+    gameOverModal.classList.remove('show');
+  }
+
+  // =========================
+  // Input (keyboard + touch)
+  // =========================
+  function moveLeft() {
+    if (!running || paused) return;
+    handleInput(-1);
+  }
+  function moveRight() {
+    if (!running || paused) return;
+    handleInput(1);
+  }
+
+  function handleInput(dir) {
+    // dir = -1 (left) or 1 (right)
+    const newLane = player.targetLane + dir;
+    if (player.laneChangeStart && player.laneChangeStart > 0) {
+      // currently moving: allow one queued input
+      if (player.queue == null) player.queue = dir;
+      return;
+    }
+    if (newLane < 0 || newLane >= CONFIG.lanes) return;
+    // commit lane change
+    player.targetLane = newLane;
+    player.laneChangeStart = performance.now();
+    player.laneChangeFromX = player.x;
+    player.laneChangeToX = laneXs[player.targetLane];
+  }
+
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowLeft' || e.key === 'a' || e.key === 'A') { moveLeft(); e.preventDefault(); }
+    if (e.key === 'ArrowRight' || e.key === 'd' || e.key === 'D') { moveRight(); e.preventDefault(); }
+    if (e.key === ' '){ // space to toggle pause
+      togglePause();
+      e.preventDefault();
+    }
+  });
+
+  // mobile touch zones
+  leftTouch.addEventListener('touchstart', (e)=>{ e.preventDefault(); moveLeft(); });
+  rightTouch.addEventListener('touchstart', (e)=>{ e.preventDefault(); moveRight(); });
+
+  // click as well for desktop
+  leftTouch.addEventListener('mousedown', (e)=>{ e.preventDefault(); moveLeft(); });
+  rightTouch.addEventListener('mousedown', (e)=>{ e.preventDefault(); moveRight(); });
+
+  // UI buttons
+  pauseBtn.addEventListener('click', togglePause);
+  restartBtn.addEventListener('click', ()=>{ resetGame(); });
+  document.getElementById('retryBtn').addEventListener('click', ()=>{ resetGame(); });
+  document.getElementById('homeBtn').addEventListener('click', ()=>{ gameOverModal.classList.remove('show'); });
+
+  function togglePause(){
+    if (!running) return;
+    paused = !paused;
+    pauseBtn.textContent = paused ? 'Resume' : 'Pause';
+    // when resuming, reset lastTime to avoid large delta
+    if (!paused) lastTime = performance.now();
+  }
+
+  // =========================
+  // Collision (deterministic)
+  // =========================
+  function checkCollision(ob) {
+    // must be same lane and vertical overlap
+    if (!ob.active) return false;
+    if (ob.lane !== player.lane) return false;
+    // vertical distance:
+    const playerTop = player.y - player.height/2;
+    const playerBottom = player.y + player.height/2;
+    const obTop = ob.y - ob.h/2;
+    const obBottom = ob.y + ob.h/2;
+
+    // use safety factor
+    const overlap = !(playerBottom < obTop + (1-CONFIG.collisionSafetyFactor)*ob.h ||
+                      playerTop > obBottom - (1-CONFIG.collisionSafetyFactor)*ob.h);
+    return overlap;
+  }
+
+  // =========================
+  // Update + Render
+  // =========================
+  function update(dtMs) {
+    if (!running || paused) return;
+
+    // progress elapsed seconds and scoring
+    elapsed += dtMs/1000;
+    score += dtMs/1000 * 10; // distance score scaling (10 points per second)
+    scoreEl.textContent = Math.floor(score);
+    // update spawn rate (decreases over time to increase difficulty)
+    spawnRate = Math.max(CONFIG.spawn.minRate, CONFIG.spawn.initialRate - CONFIG.spawn.rateDecreasePerSecond * elapsed * 1000/1000);
+
+    // spawn handling
+    spawnTimer += dtMs;
+    if (spawnTimer >= spawnRate) {
+      spawnTimer = 0;
+      spawnObstacle();
+    }
+
+    // update obstacles
+    for (const o of pool) {
+      if (!o.active) continue;
+      o.y += o.speed * (dtMs/1000);
+      // deactivate when off-screen
+      if (o.y - o.h/2 > canvas.height + 60) o.active = false;
+    }
+
+    // lane smoothing
+    if (player.laneChangeStart) {
+      const t0 = player.laneChangeStart;
+      const t = performance.now();
+      const progress = Math.min(1, (t - t0) / CONFIG.laneChangeDuration);
+      // simple ease-out
+      const eased = 1 - Math.pow(1 - progress, 3);
+      player.x = player.laneChangeFromX + (player.laneChangeToX - player.laneChangeFromX) * eased;
+      if (progress >= 1) {
+        // finish
+        player.lane = player.targetLane;
+        player.laneChangeStart = 0;
+        player.laneChangeFromX = null;
+        player.laneChangeToX = null;
+        // apply queued input if present
+        if (player.queue) {
+          handleInput(player.queue);
+          player.queue = null;
+        }
+      }
+    }
+
+    // collision checks (deterministic)
+    for (const o of pool) {
+      if (!o.active) continue;
+      if (checkCollision(o)) {
+        // collision -> game over
+        endGame();
+        return;
+      }
+    }
+  }
+
+  function endGame() {
+    running = false;
+    paused = false;
+    // finalize score
+    const final = Math.floor(score);
+    finalScore.textContent = final;
+    if (final > bestScore) {
+      bestScore = final;
+      localStorage.setItem(bestKey, String(bestScore));
+      bestEl.textContent = bestScore;
+    }
+    finalBest.textContent = bestScore;
+    gameOverModal.classList.add('show');
+  }
+
+  function render() {
+    // clear
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+
+    // draw road background
+    const roadLeft = CONFIG.roadPadding;
+    const roadRight = canvas.width - CONFIG.roadPadding;
+    const roadTop = 20;
+    const roadBottom = canvas.height - 20;
+    ctx.fillStyle = '#071523';
+    roundRect(ctx, roadLeft, roadTop, roadRight-roadLeft, roadBottom-roadTop, 18);
+    ctx.fill();
+
+    // lane separators
+    ctx.strokeStyle = 'rgba(255,255,255,0.06)';
+    ctx.lineWidth = 2;
+    ctx.setLineDash([18,18]);
+    for (let i=1;i<CONFIG.lanes;i++){
+      const x = roadLeft + i*laneWidth;
+      ctx.beginPath();
+      ctx.moveTo(x, roadTop+10);
+      ctx.lineTo(x, roadBottom-10);
+      ctx.stroke();
+    }
+    ctx.setLineDash([]);
+
+    // draw obstacles
+    for (const o of pool) {
+      if (!o.active) continue;
+      drawCar(ctx, o.x, o.y, o.w, o.h, '#d9534f', '#6b1a17');
+    }
+
+    // draw player
+    drawCar(ctx, player.x, player.y, player.width, player.height, '#1fb6ff', '#0b7999');
+
+    // small HUD overlay on canvas (optional)
+    // draw speed / difficulty indicator
+    ctx.fillStyle = 'rgba(0,0,0,0.25)';
+    ctx.fillRect(10,10,120,30);
+    ctx.fillStyle = '#fff';
+    ctx.font = '12px system-ui';
+    ctx.fillText('Time: ' + Math.floor(elapsed) + 's', 18,30);
+  }
+
+  // Helpers
+  function drawCar(ctx,x,y,w,h,main,trim){
+    // main body
+    ctx.save();
+    ctx.translate(x,y);
+    ctx.fillStyle = main;
+    roundRect(ctx,-w/2,-h/2,w,h,12);
+    ctx.fill();
+    // windows
+    ctx.fillStyle = 'rgba(255,255,255,0.12)';
+    roundRect(ctx,-w/2+6,-h/2+8,w-12,h/3,6);
+    ctx.fill();
+    // trim
+    ctx.fillStyle = trim;
+    roundRect(ctx,-w/2,-h/2 + h - 18,w,12,6);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function roundRect(ctx,x,y,w,h,r){
+    const radius = r;
+    ctx.beginPath();
+    ctx.moveTo(x+radius,y);
+    ctx.arcTo(x+w,y,x+w,y+h,radius);
+    ctx.arcTo(x+w,y+h,x,y+h,radius);
+    ctx.arcTo(x,y+h,x,y,radius);
+    ctx.arcTo(x,y,x+w,y,radius);
+    ctx.closePath();
+  }
+
+  // =========================
+  // Main loop (fixed timestep)
+  // =========================
+  function loop(now) {
+    if (!lastTime) lastTime = now;
+    let delta = now - lastTime;
+    if (delta > 250) delta = 250; // avoid spiral of death on tab switch
+    lastTime = now;
+    if (!running) {
+      // still render static frame
+      render();
+      requestAnimationFrame(loop);
+      return;
+    }
+    if (!paused) {
+      accumulator += delta;
+      while (accumulator >= TICK) {
+        update(TICK);
+        accumulator -= TICK;
+      }
+    }
+    render();
+    requestAnimationFrame(loop);
+  }
+
+  // =========================
+  // Start
+  // =========================
+  resetGame();
+  requestAnimationFrame(loop);
+
+  // =========================
+  // Small autospawn improvement: spawn obstacles staggered slightly
+  // =========================
+  // (already implemented via spawnTimer and spawnRate)
+
+  // =========================
+  // Expose some debug (optional)
+  // =========================
+  window._laneGame = { resetGame, pool, player, CONFIG };
+
+})();
+</script>
+</body>
+</html>
